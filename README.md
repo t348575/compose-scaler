@@ -40,6 +40,7 @@ Confiugration for projects here is compulsory, but not in the traefik middleware
 ssh_host: my_host:22
 ssh_username: my_user
 projects_dir: /path/on/host/to/compose/projects
+stop_only: false
 public_key: /compose_scaler_key.pub
 private_key: /compose_scaler_key
 projects:

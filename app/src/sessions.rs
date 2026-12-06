@@ -320,6 +320,11 @@ impl ProjectManager {
         )
         .expect("Could not parse config file");
 
+        let mut c = c;
+        if let Ok(v) = std::env::var("STOP_ONLY") {
+            c.stop_only = matches!(v.to_lowercase().as_str(), "1" | "true" | "yes");
+        }
+
         let session = Self::connect_ssh(&c);
 
         let mut pm = ProjectManager {
@@ -629,7 +634,8 @@ impl ProjectManager {
         only: &[String],
     ) -> Result<(), ProjectError> {
         self.validate_only_services(name, command, only)?;
-        if let Err(err) = self.exec_command(name, &format!("{command} down {}", only.join(" "))) {
+        let verb = if self.c.stop_only { "stop" } else { "down" };
+        if let Err(err) = self.exec_command(name, &format!("{command} {verb} {}", only.join(" "))) {
             return Err(ProjectError::StopError(err.to_owned()));
         }
         Ok(())

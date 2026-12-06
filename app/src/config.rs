@@ -21,5 +21,7 @@ pub struct Config {
     pub projects_dir: String,
     pub public_key: String,
     pub private_key: String,
+    #[serde(default)]
+    pub stop_only: bool,
     pub projects: Vec<crate::sessions::Config>,
 }
