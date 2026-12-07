@@ -40,6 +40,7 @@ pub struct Config {
     pub theme: String,
     refresh_frequency: Duration,
     custom_command: Option<String>,
+    scale: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -63,6 +64,8 @@ pub struct ParseConfig {
     )]
     refresh_frequency: Duration,
     custom_command: Option<String>,
+    #[serde(default = "default_scale")]
+    scale: bool,
 }
 
 #[derive(Debug, Clone, Eq, Hash)]
@@ -111,6 +114,7 @@ impl From<ParseConfig> for Config {
             theme: value.theme,
             refresh_frequency: value.refresh_frequency,
             custom_command: value.custom_command,
+            scale: value.scale,
             only,
         }
     }
@@ -125,6 +129,7 @@ impl From<Config> for ParseConfig {
             theme: value.theme,
             refresh_frequency: value.refresh_frequency,
             custom_command: value.custom_command,
+            scale: value.scale,
             only: if value.only.is_empty() {
                 None
             } else {
@@ -174,6 +179,18 @@ where
     }
 
     deserializer.deserialize_any(StringOrSeq)
+}
+
+fn default_scale() -> bool {
+    true
+}
+
+fn is_scaled(configured: &[Config], config: &Config) -> bool {
+    let key = ProjectKey::from_config(config);
+    config.scale
+        && !configured
+            .iter()
+            .any(|c| !c.scale && ProjectKey::from_config(c) == key)
 }
 
 fn default_theme() -> String {
@@ -431,6 +448,9 @@ impl ProjectManager {
 
     pub fn set_this(&mut self, self_instance: SharedProjectManager) {
         for config in load_sessions(&self.state_file) {
+            if !is_scaled(&self.c.projects, &config) {
+                continue;
+            }
             let key = ProjectKey::from_config(&config);
             let p = self
                 .projects
@@ -474,6 +494,30 @@ impl ProjectManager {
 
         if keys.is_empty() {
             return Err(ProjectError::OverrideError("Project not found".to_owned()));
+        }
+
+        let (keys, unscaled): (Vec<_>, Vec<_>) = keys
+            .into_iter()
+            .partition(|k| is_scaled(&self.c.projects, &self.projects[k].config));
+
+        for k in &unscaled {
+            let cfg = self.projects[k].config.clone();
+            let status = match command {
+                OverrideCommand::Start => {
+                    self.start_project(&cfg.name, &cfg.command(), &cfg.only)
+                        .await?;
+                    Status::Running
+                }
+                OverrideCommand::Stop => {
+                    self.stop_project(&cfg.name, &cfg.command(), &cfg.only)
+                        .await?;
+                    Status::NotRunning
+                }
+                OverrideCommand::Clear => continue,
+            };
+            if let Some(p) = self.projects.get_mut(k) {
+                p.status = status;
+            }
         }
 
         match command {
@@ -524,6 +568,10 @@ impl ProjectManager {
         &mut self,
         config: Config,
     ) -> Result<(Status, Vec<ContainerStatus>), ProjectError> {
+        if !is_scaled(&self.c.projects, &config) {
+            return Ok((Status::Running, Vec::new()));
+        }
+
         let key = ProjectKey::from_config(&config);
         self.projects
             .entry(key.clone())
@@ -942,6 +990,17 @@ fn unrecoverable_instance_state(last: &mut ContainerStatus) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scale_flag() {
+        use crate::sessions::{is_scaled, Config};
+
+        let parse = |s: &str| serde_json::from_str::<Config>(s).unwrap();
+        let configured = [parse(r#"{ "name": "gitea", "scale": false }"#)];
+
+        assert!(!is_scaled(&configured, &parse(r#"{ "name": "gitea" }"#)));
+        assert!(is_scaled(&configured, &parse(r#"{ "name": "immich" }"#)));
+    }
+
     #[test]
     fn state_round_trip() {
         use crate::sessions::{load_sessions, save_sessions, Config, ProjectKey};

@@ -51,6 +51,7 @@ projects:
     display_name: Dockge # displayed on the waiting page
     refresh_frequency: 5s # how often to refresh status, etc.
     session_duration: 5m # time before running docker compose down
+    scale: true # false: never started or stopped automatically, only through overrides
     # if required, pass a path to a custom docker compose, eg. overleaf uses one
     # the default is "docker compose"
     custom_command: bin/docker-compose
