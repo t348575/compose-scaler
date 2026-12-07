@@ -396,6 +396,12 @@ impl ProjectManager {
     }
 
     pub fn set_this(&mut self, self_instance: SharedProjectManager) {
+        for (key, p) in &mut self.projects {
+            if p.instance_states.iter().any(|s| s.container_id.is_some()) {
+                let watcher = Self::manage_project(key.clone(), self_instance.clone());
+                p.handle = Some(spawn(watcher));
+            }
+        }
         self.this = Some(self_instance)
     }
 
