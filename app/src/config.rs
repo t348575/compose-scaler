@@ -12,6 +12,8 @@ pub struct Args {
     /// config file
     #[arg(short, long)]
     pub config_file: String,
+    #[arg(short, long, default_value = "/state/sessions.json")]
+    pub state_file: std::path::PathBuf,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

@@ -32,6 +32,8 @@ services:
       - /home/my_user/.ssh/compose_scaler_key:/compose_scaler_key:ro
     # compose-scaler config file
       - ./compose-scaler.yaml:/config.yaml:ro
+    # active sessions, resumed after a restart
+      - ./compose-scaler-state:/state
 ```
 
 * Sample compose-scaler config:

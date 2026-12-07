@@ -1,8 +1,8 @@
 use std::{
     fs,
-    io::Read,
+    io::{ErrorKind, Read, Write},
     net::TcpStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -49,6 +49,7 @@ pub struct ParseConfig {
     only: Option<Vec<String>>,
     display_name: Option<String>,
     #[serde(
+        serialize_with = "serialize_duration",
         deserialize_with = "parse_into_duration",
         default = "default_session_duration"
     )]
@@ -56,6 +57,7 @@ pub struct ParseConfig {
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(
+        serialize_with = "serialize_duration",
         deserialize_with = "parse_into_duration",
         default = "default_refresh_frequency"
     )]
@@ -220,6 +222,33 @@ where
     }))
 }
 
+fn serialize_duration<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&format!("{}s", d.as_secs()))
+}
+
+fn load_sessions(path: &Path) -> Vec<Config> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            error!("Could not read state file {path:?}: {err}");
+            return Vec::new();
+        }
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+        error!("Could not parse state file {path:?}: {err}");
+        Vec::new()
+    })
+}
+
+fn save_sessions(path: &Path, sessions: &[&Config]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(sessions)?)?;
+    file.sync_all()?;
+    fs::rename(tmp, path)
+}
+
 fn human_duration(dur: u128) -> String {
     match dur {
         0..=59999 => format!("{}s", dur / 1000),
@@ -237,6 +266,7 @@ pub enum OverrideCommand {
 
 #[derive(Debug)]
 struct Project {
+    active: bool,
     scale_override: bool,
     config: Config,
     last_invoke: Instant,
@@ -268,6 +298,7 @@ pub enum ContainerStateStatus {
 impl Project {
     fn new(config: Config) -> Project {
         Project {
+            active: false,
             scale_override: false,
             config,
             handle: None,
@@ -285,6 +316,7 @@ pub struct ProjectManager {
     this: Option<SharedProjectManager>,
     session: Session,
     c: config::Config,
+    state_file: PathBuf,
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
@@ -333,6 +365,7 @@ impl ProjectManager {
             this: None,
             session,
             c: c.clone(),
+            state_file: args.state_file.clone(),
         };
 
         for c in c.projects {
@@ -343,6 +376,7 @@ impl ProjectManager {
                 pm.projects.insert(
                     key,
                     Project {
+                        active: false,
                         scale_override: false,
                         config: c,
                         last_invoke: if status == Status::NotRunning {
@@ -396,13 +430,34 @@ impl ProjectManager {
     }
 
     pub fn set_this(&mut self, self_instance: SharedProjectManager) {
-        for (key, p) in &mut self.projects {
-            if p.instance_states.iter().any(|s| s.container_id.is_some()) {
-                let watcher = Self::manage_project(key.clone(), self_instance.clone());
-                p.handle = Some(spawn(watcher));
-            }
+        for config in load_sessions(&self.state_file) {
+            let key = ProjectKey::from_config(&config);
+            let p = self
+                .projects
+                .entry(key.clone())
+                .or_insert_with(|| Project::new(config.clone()));
+            p.config = config;
+            p.active = true;
+            p.last_invoke = Instant::now();
+            p.handle = Some(spawn(Self::manage_project(key, self_instance.clone())));
         }
         self.this = Some(self_instance)
+    }
+
+    fn set_active(&mut self, key: &ProjectKey, active: bool) {
+        match self.projects.get_mut(key) {
+            Some(p) if p.active != active => p.active = active,
+            _ => return,
+        }
+        let sessions: Vec<&Config> = self
+            .projects
+            .values()
+            .filter(|p| p.active)
+            .map(|p| &p.config)
+            .collect();
+        if let Err(err) = save_sessions(&self.state_file, &sessions) {
+            error!("Could not save state file {:?}: {err}", self.state_file);
+        }
     }
 
     pub async fn override_command(
@@ -437,11 +492,12 @@ impl ProjectManager {
                         p.scale_override = true;
                         p.status = Status::NotRunning;
                         let cfg = p.config.clone();
-                        if let Err(err) = self
+                        match self
                             .stop_project(&cfg.name, &cfg.command(), &cfg.only)
                             .await
                         {
-                            error!("(When stopping for idling) {err}");
+                            Ok(()) => self.set_active(k, false),
+                            Err(err) => error!("(When stopping for idling) {err}"),
                         }
                     }
                 }
@@ -469,15 +525,12 @@ impl ProjectManager {
         config: Config,
     ) -> Result<(Status, Vec<ContainerStatus>), ProjectError> {
         let key = ProjectKey::from_config(&config);
-        let project = if self.projects.contains_key(&key) {
-            let item = self.projects.get_mut(&key).unwrap();
-            item.config = config.clone();
-            item
-        } else {
-            self.projects
-                .insert(key.clone(), Project::new(config.clone()));
-            self.projects.get_mut(&key).unwrap()
-        };
+        self.projects
+            .entry(key.clone())
+            .or_insert_with(|| Project::new(config.clone()))
+            .config = config.clone();
+        self.set_active(&key, true);
+        let project = self.projects.get_mut(&key).unwrap();
 
         if let Status::NotRunning = project.status {
             project.status = Status::Starting;
@@ -579,11 +632,12 @@ impl ProjectManager {
 
             if p.last_invoke.elapsed() >= p.config.session_duration {
                 p.status = Status::NotRunning;
-                if let Err(err) = project_manager
+                match project_manager
                     .stop_project(&name, &custom_command, &only)
                     .await
                 {
-                    error!("(When stopping for idling) {err}");
+                    Ok(()) => project_manager.set_active(&key, false),
+                    Err(err) => error!("(When stopping for idling) {err}"),
                 }
                 break;
             } else {
@@ -888,6 +942,29 @@ fn unrecoverable_instance_state(last: &mut ContainerStatus) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn state_round_trip() {
+        use crate::sessions::{load_sessions, save_sessions, Config, ProjectKey};
+
+        let path = std::env::temp_dir().join(format!("cs-state-{}.json", std::process::id()));
+        assert!(load_sessions(&path).is_empty());
+
+        let config: Config = serde_json::from_str(
+            r#"{ "name": "arr", "only": "seerr", "session_duration": "15m", "custom_command": "docker compose --profile seerr" }"#,
+        )
+        .unwrap();
+        save_sessions(&path, &[&config]).unwrap();
+        let loaded = load_sessions(&path);
+
+        assert_eq!(loaded.len(), 1);
+        assert!(ProjectKey::from_config(&loaded[0]) == ProjectKey::from_config(&config));
+        assert_eq!(loaded[0].session_duration, config.session_duration);
+
+        std::fs::write(&path, "garbage").unwrap();
+        assert!(load_sessions(&path).is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn duration_parse() {
         use crate::sessions::parse_into_duration;
